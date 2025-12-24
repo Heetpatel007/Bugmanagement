@@ -1,0 +1,16 @@
+{
+  "AWSEBDockerrunVersion": "1",
+  "Authentication": {
+    "Bucket": "elasticbeanstalk-us-east-1-ACCOUNT_ID",
+    "Key": ".dockercfg"
+  },
+  "Image": {
+    "Name": "ACCOUNT_ID.dkr.ecr.us-east-1.amazonaws.com/bugnova:latest",
+    "Update": "true"
+  },
+  "Ports": [
+    {
+      "ContainerPort": "3000"
+    }
+  ]
+}

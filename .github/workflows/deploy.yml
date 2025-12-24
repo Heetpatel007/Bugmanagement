@@ -1,0 +1,111 @@
+name: Deploy to AWS
+
+on:
+  push:
+    branches: [ main ]
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: bugnova-backend
+  EB_APPLICATION_NAME: bugnova
+  EB_ENVIRONMENT_NAME: bugnova-dev-env
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    # --------------------------------------------
+    # 1️⃣ CREATE ECR REPOSITORY IF NOT EXISTS
+    # --------------------------------------------
+    - name: Create ECR repository if missing
+      run: |
+        if ! aws ecr describe-repositories --repository-names $ECR_REPOSITORY >/dev/null 2>&1; then
+          echo "ECR repository not found. Creating..."
+          aws ecr create-repository --repository-name $ECR_REPOSITORY --region $AWS_REGION
+        else
+          echo "ECR repository already exists."
+        fi
+
+    - name: Login to Amazon ECR
+      id: login-ecr
+      uses: aws-actions/amazon-ecr-login@v2
+
+    # --------------------------------------------
+    # 2️⃣ Ensure Beanstalk EC2 Role has ECR Access
+    # --------------------------------------------
+    - name: Ensure Beanstalk ECR permissions
+      run: |
+        ROLE_NAME="aws-elasticbeanstalk-ec2-role"
+        POLICY_ARN="arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly"
+
+        if ! aws iam list-attached-role-policies --role-name $ROLE_NAME --query "AttachedPolicies[].PolicyArn" --output text | grep -q $POLICY_ARN; then
+          echo "Attaching ECR read policy to Beanstalk role..."
+          aws iam attach-role-policy --role-name $ROLE_NAME --policy-arn $POLICY_ARN
+        else
+          echo "Policy already attached."
+        fi
+
+    # --------------------------------------------
+    # 3️⃣ Build & Push Docker Image
+    # --------------------------------------------
+    - name: Build, tag, and push image to Amazon ECR
+      env:
+        ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        IMAGE_TAG: ${{ github.sha }}
+      run: |
+        docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG .
+        docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+        
+        docker tag $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG \
+                   $ECR_REGISTRY/$ECR_REPOSITORY:latest
+        docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+
+    # --------------------------------------------
+    # 4️⃣ Generate Dockerrun + ZIP for EB
+    # --------------------------------------------
+    - name: Generate deployment files
+      env:
+        ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+      run: |
+        cat > Dockerrun.aws.json << EOF
+        {
+          "AWSEBDockerrunVersion": "1",
+          "Image": {
+            "Name": "$ECR_REGISTRY/$ECR_REPOSITORY:latest",
+            "Update": "true"
+          },
+          "Ports": [
+            {
+              "ContainerPort": "3000"
+            }
+          ]
+        }
+        EOF
+
+        zip -r deploy.zip Dockerrun.aws.json
+
+    # --------------------------------------------
+    # 5️⃣ Deploy to Elastic Beanstalk
+    # --------------------------------------------
+    - name: Deploy to Elastic Beanstalk
+      uses: einaregilsson/beanstalk-deploy@v22
+      with:
+        aws_access_key: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws_secret_key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        application_name: ${{ env.EB_APPLICATION_NAME }}
+        environment_name: ${{ env.EB_ENVIRONMENT_NAME }}
+        region: ${{ env.AWS_REGION }}
+        version_label: ${{ github.sha }}
+        deployment_package: deploy.zip
+        use_existing_version_if_available: true
